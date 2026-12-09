@@ -55,7 +55,7 @@ All code logic located in `cli.js`, other files is just testing scripts or stati
 
 Any user can check that the precompiled `tornado-cli.exe` matches the source code. To verify **tornado-cli.exe**:
 
-1. Build docker image from latest commit: `docker build -t tornado-cli .`
+1. Build docker image from latest commit: `docker build --no-cache -t tornado-cli .` (to build a specific commit add `--build-arg GIT_REF=<commit hash>`)
 2. Create container`docker create --name tornado-cli tornado-cli:latest`
 3. Copy executable from container `docker cp tornado-cli:/home/root/tornado-cli/tornado-cli.exe tornado-cli-verify.exe`
 4. Compare hashes of original tornado-cli.exe and freshly generated executable with two commands: on Windows use `CertUtil -hashfile tornado-cli.exe SHA256` and `CertUtil -hashfile tornado-cli-verify.exe SHA256`, on Linux - `sha256sum tornado-cli.exe` and `sha256sum tornado-cli-verify.exe`. Hashes should be identical.

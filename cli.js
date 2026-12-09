@@ -2,6 +2,8 @@
 
 require('dotenv').config();
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
 const assert = require('assert');
 const snarkjs = require('@tornado/snarkjs');
@@ -36,9 +38,7 @@ const relayerAggregatorAddress = config.deployments[`netId1`].relayerAggregator;
 const relayerRegistryAddress = config.deployments[`netId1`].relayerRegistry;
 const relayerRegistryDeployedBlockNumber = config.deployments["netId1"].relayerRegistryDeployedBlockNumber;
 
-// Ensure the subdomains array length is exactly 20 (as required by the string[20] contract parameter) to avoid out-of-bounds addressing
 const relayerSubdomains = Object.values(config.deployments).map(({ ensSubdomainKey }) => ensSubdomainKey);
-while (relayerSubdomains.length < 20) relayerSubdomains.push('');
 
 const tornTokenAddress = "0x77777FeDdddFfC19Ff86DB637967013e6C6A116C";
 const governanceAddress = "0x5efda50f22d34F262c29268506C5Fa42cB56A1Ce";
@@ -1066,11 +1066,9 @@ async function selectDefaultRpc(chainId, eventType, isSubgraphAvailable = false)
 
           try {
             const results = await multicall3Contract.methods.aggregate3(calls).call();
-            const hasValidResult = Array.isArray(results) && results.some(
-              (entry) => entry.success && entry.returnData && entry.returnData !== '0x'
-            );
-            if (!hasValidResult) {
-              throw new Error("All aggregate3 relayersData subcalls failed or reverted");
+            // The first relayers can lose their ENS records, so only check that the RPC answered all calls
+            if (!Array.isArray(results) || results.length !== calls.length) {
+              throw new Error("Invalid aggregate3 response");
             }
           } catch (e) {
             throw new Error(`RPC cannot handle relayersData call: ${e.message || e}`);
@@ -1188,15 +1186,6 @@ async function getRelayers(chainId) {
         stakeBalance: curr.balance,
         relayerAddress: relayer.address.toLowerCase()
       });
-    } else {
-      console.warn(`Relayer ${relayer.ensName} invalid:`, {
-        isOwner,
-        hasTXT: Boolean(hostname),
-        hasMinBalance,
-        isRegistered: Boolean(curr?.isRegistered),
-        isHostWithoutProtocol: !isHostWithProtocol,
-        isMainnetSubdomain: Boolean(mainnetSubdomain)
-      });
     }
     return acc;
   }
@@ -1221,12 +1210,28 @@ async function getRelayers(chainId) {
       callData: aggregator.methods.relayersData([hash], relayerSubdomains).encodeABI()
     }));
 
+    // Some RPCs reject big eth_call batches (gas cap, response size, rate limit), so split a failed
+    // batch in half and try again instead of losing all relayers in it
+    async function aggregate3WithRetry(batch) {
+      try {
+        return await multicall3.methods.aggregate3(batch).call();
+      } catch (err) {
+        if (batch.length <= 10) {
+          console.error(`Multicall3 call for ${batch.length} relayers failed:`, err.message);
+          return batch.map(() => ({ success: false, returnData: '0x' }));
+        }
+        await sleep(500);
+        const half = Math.ceil(batch.length / 2);
+        return [...(await aggregate3WithRetry(batch.slice(0, half))), ...(await aggregate3WithRetry(batch.slice(half)))];
+      }
+    }
+
     const CHUNK_SIZE = 100;
     for (let i = 0; i < calls.length; i += CHUNK_SIZE) {
       const chunkCalls = calls.slice(i, i + CHUNK_SIZE);
 
       try {
-        const multicallResults = await multicall3.methods.aggregate3(chunkCalls).call({ gas: 30000000 });
+        const multicallResults = await aggregate3WithRetry(chunkCalls);
 
         multicallResults.forEach((entry, idx) => {
           const hash = uniqueHashes[i + idx];
@@ -1248,8 +1253,6 @@ async function getRelayers(chainId) {
             } catch (err) {
               console.warn(`Decode failed for hash ${hash}:`, err.message);
             }
-          } else {
-            console.warn(`Relayer call failed (allowFailure): ${hash}`);
           }
         });
       } catch (err) {
@@ -1291,7 +1294,7 @@ async function getRelayers(chainId) {
   async function getAvailableRelayersData(relayers) {
     const results = [];
     const CONCURRENCY = 6;
-    const TIMEOUT_MS = 5000;
+    const TIMEOUT_MS = globals.requestOptions.timeout;
 
     async function checkOne(relayer) {
       console.log(`  → checking ${relayer.hostname} ...`);
@@ -1319,13 +1322,13 @@ async function getRelayers(chainId) {
             statusData.health.status === 'true' ||
             statusData.health.status === 'ok');
 
-        // Critical: rewardAccount must match the on-chain relayerAddress
+        // On mainnet rewardAccount must match the on-chain relayerAddress because TORN is burned there,
+        // on other chains relayers can use a different reward account (same check as classic-ui)
         const rewardAccount = (statusData.rewardAccount || '').toLowerCase();
         const registeredAddress = (relayer.relayerAddress || '').toLowerCase();
         const addressMatch =
-          rewardAccount &&
-          registeredAddress &&
-          rewardAccount === registeredAddress;
+          Number(chainId) !== 1 ||
+          (rewardAccount && registeredAddress && rewardAccount === registeredAddress);
 
         if (statusData.rewardAccount && isHealthy && addressMatch) {
           console.log(`✓ Available: ${relayer.hostname}`);
@@ -1928,6 +1931,10 @@ async function initNetwork({ rpc, chainId, privateKey, torPort, onlyRpc, eventTy
       httpsAgent: new SocksProxyAgent('socks5h://127.0.0.1:' + torPort),
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; rv:91.0) Gecko/20100101 Firefox/91.0' }
     };
+    // Other libraries make their own requests with the default agents, e.g. the fee oracle (ethers and axios in
+    // @tornado/tornado-oracles, which also calls gas price APIs), so send those through tor as well
+    http.globalAgent = new SocksProxyAgent('socks5h://127.0.0.1:' + torPort);
+    https.globalAgent = new SocksProxyAgent('socks5h://127.0.0.1:' + torPort);
   }
 
   if (chainId && !rpc) {
