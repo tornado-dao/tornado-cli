@@ -551,6 +551,15 @@ async function generateProof({ deposit, currency, amount, recipient, relayerAddr
   console.time('Proof time');
   // groth16 initialises a lot of Promises that will never be resolved, that's why we need to use process.exit to terminate the CLI
   const groth16 = await buildGroth16();
+  // Workaround for @tornado/websnark Node.js blinding scalar bug:
+  // putBin used `new Uint32Array(b)`, which expands a 32-byte Node Buffer into 32 u32 words
+  // (leaving only 64 bits of entropy in the 32-byte scalar slot and overflowing 96 bytes).
+  groth16.putBin = function (p, b) {
+    const src = ArrayBuffer.isView(b)
+      ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
+      : new Uint8Array(b);
+    new Uint8Array(this.memory.buffer, p, src.byteLength).set(src);
+  };
   const circuit = require('./circuits/tornado.json');
   const provingKey = fs.readFileSync('./circuits/tornadoProvingKey.bin').buffer;
   const proofData = await websnarkUtils.genWitnessAndProve(groth16, input, circuit, provingKey);
