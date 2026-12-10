@@ -44,6 +44,12 @@ const tornTokenAddress = "0x77777FeDdddFfC19Ff86DB637967013e6C6A116C";
 const governanceAddress = "0x5efda50f22d34F262c29268506C5Fa42cB56A1Ce";
 const stakingRewardsAddress = "0x5B3f656C80E8ddb9ec01Dd9018815576E9238c29";
 
+// Mainnet values from relayer 4.1.7 and classic-ui (proposal 76)
+const MAINNET_WITHDRAWAL_GAS = 800000;
+const MAINNET_MIN_GAS_LIMIT = 1000000;
+const MAINNET_MAX_GAS_LIMIT = 2000000;
+const MAINNET_MIN_PRIORITY_FEE = toBN(toWei('0.3', 'gwei'));
+
 // ---------- Multicall3 ----------
 const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
 const MULTICALL3_ABI = [
@@ -264,6 +270,31 @@ async function submitTransaction(signedTX) {
     });
 }
 
+// Same as classic-ui: tip from the node but at least 0.3 gwei, max fee leaves 25% room for the base fee
+async function getMainnetFees() {
+  const { provider } = globals.feeOracle;
+  const [block, tip] = await Promise.all([
+    provider.getBlock('latest'),
+    provider.send('eth_maxPriorityFeePerGas', []).catch(() => null)
+  ]);
+
+  let priorityFee = tip ? toBN(tip) : toBN(0);
+  if (priorityFee.lt(MAINNET_MIN_PRIORITY_FEE)) priorityFee = MAINNET_MIN_PRIORITY_FEE;
+  const maxFee = toBN(block.baseFeePerGas.toString()).muln(125).divn(100).add(priorityFee);
+
+  return { maxFeePerGas: web3Utils.toHex(maxFee), maxPriorityFeePerGas: web3Utils.toHex(priorityFee) };
+}
+
+async function getMainnetWithdrawalGasLimit(tx) {
+  try {
+    const gas = await globals.web3Instance.estimateGas(tx);
+    return Math.min(Math.max(Math.ceil(gas * 1.2), MAINNET_MIN_GAS_LIMIT), MAINNET_MAX_GAS_LIMIT);
+  } catch (e) {
+    console.log('Could not estimate withdrawal gas, using', MAINNET_MIN_GAS_LIMIT, '-', e.message);
+    return MAINNET_MIN_GAS_LIMIT;
+  }
+}
+
 async function generateTransaction(to, encodedData, value = 0, txType = 'other') {
   const { signerAddress, privateKey, netSymbol, netId, web3Instance, shouldPromptConfirmation } = globals;
   const nonce = await web3Instance.getTransactionCount(signerAddress);
@@ -276,7 +307,16 @@ async function generateTransaction(to, encodedData, value = 0, txType = 'other')
     data: encodedData
   };
   if (txType === 'send') incompletedTx['from'] = signerAddress;
-  const { gasPrice, gasLimit } = await globals.feeOracle.getGasParams({ tx: incompletedTx, txType });
+  let { gasPrice, gasLimit } = await globals.feeOracle.getGasParams({ tx: incompletedTx, txType });
+  let priorityFee;
+  if (netId == 1) {
+    const fees = await getMainnetFees();
+    gasPrice = fees.maxFeePerGas;
+    priorityFee = fees.maxPriorityFeePerGas;
+    if (txType === 'user_withdrawal') {
+      gasLimit = await getMainnetWithdrawalGasLimit({ ...incompletedTx, from: signerAddress });
+    }
+  }
   const gasCosts = toBN(gasPrice).mul(toBN(gasLimit));
   const totalCosts = value.add(gasCosts);
 
@@ -295,7 +335,7 @@ async function generateTransaction(to, encodedData, value = 0, txType = 'other')
         value: value,
         nonce: nonce,
         maxFeePerGas: gasPrice,
-        maxPriorityFeePerGas: web3Utils.toHex(web3Utils.toWei('3', 'gwei')),
+        maxPriorityFeePerGas: priorityFee,
         gas: gasLimit,
         data: encodedData
       };
@@ -693,7 +733,9 @@ async function withdraw({ deposit, currency, amount, recipient, relayerURL, refu
       amount,
       decimals,
       refund,
-      tokenPriceInEth: ethPrices?.[currency]
+      tokenPriceInEth: ethPrices?.[currency],
+      // relayers check the fee against 75% of this, 550k is too low since 4.1.7
+      predefinedGasLimit: netId == 1 ? MAINNET_WITHDRAWAL_GAS : undefined
     });
 
     const { proof, args } = await calculateDataForRelayer(totalWithdrawalFeeViaRelayer);
