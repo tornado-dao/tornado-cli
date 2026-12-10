@@ -44,6 +44,9 @@ const tornTokenAddress = "0x77777FeDdddFfC19Ff86DB637967013e6C6A116C";
 const governanceAddress = "0x5efda50f22d34F262c29268506C5Fa42cB56A1Ce";
 const stakingRewardsAddress = "0x5B3f656C80E8ddb9ec01Dd9018815576E9238c29";
 
+// Mainnet values from relayer 4.1.7 and classic-ui (proposal 76)
+const MAINNET_WITHDRAWAL_GAS = 800000;
+
 // ---------- Multicall3 ----------
 const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
 const MULTICALL3_ABI = [
@@ -693,7 +696,9 @@ async function withdraw({ deposit, currency, amount, recipient, relayerURL, refu
       amount,
       decimals,
       refund,
-      tokenPriceInEth: ethPrices?.[currency]
+      tokenPriceInEth: ethPrices?.[currency],
+      // relayers check the fee against 75% of this, 550k is too low since 4.1.7
+      predefinedGasLimit: netId == 1 ? MAINNET_WITHDRAWAL_GAS : undefined
     });
 
     const { proof, args } = await calculateDataForRelayer(totalWithdrawalFeeViaRelayer);
