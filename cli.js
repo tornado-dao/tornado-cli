@@ -507,6 +507,23 @@ async function generateMerkleProof(deposit, currency, amount) {
 }
 
 /**
+ * Fix weak proof blinding in node.
+ * websnark passes crypto.randomBytes(32) to putBin() for the r and s blinding values when it runs in node,
+ * and new Uint32Array(buffer) copies a Buffer byte by byte, so r and s got only 64 random bits instead of 256
+ * @param {Object} groth16 websnark groth16 instance
+ * @return {Object} Same instance with fixed putBin()
+ */
+function fixWebsnarkBlinding(groth16) {
+  const putBin = groth16.putBin;
+  groth16.putBin = function (p, b) {
+    // Pass the raw bytes like in browser, so all 32-bit words are random
+    if (Buffer.isBuffer(b)) b = new Uint8Array(b).buffer;
+    return putBin.call(this, p, b);
+  };
+  return groth16;
+}
+
+/**
  * @typedef {Object} ProofData
  * @property {string} proof - ZK-SNARK proof
  * @property {Array<string>} args - Withdrawal transaction proofed arguments
@@ -550,7 +567,7 @@ async function generateProof({ deposit, currency, amount, recipient, relayerAddr
   console.log('Generating SNARK proof');
   console.time('Proof time');
   // groth16 initialises a lot of Promises that will never be resolved, that's why we need to use process.exit to terminate the CLI
-  const groth16 = await buildGroth16();
+  const groth16 = fixWebsnarkBlinding(await buildGroth16());
   const circuit = require('./circuits/tornado.json');
   const provingKey = fs.readFileSync('./circuits/tornadoProvingKey.bin').buffer;
   const proofData = await websnarkUtils.genWitnessAndProve(groth16, input, circuit, provingKey);
